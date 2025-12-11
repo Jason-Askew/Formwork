@@ -10,7 +10,7 @@ import type {
   FormProgress,
   ExportedFormData,
 } from './types.js';
-import { parsePDF, cleanExtractedText } from './pdf-parser.js';
+import { parsePDF, parsePDFFromBuffer, cleanExtractedText } from './pdf-parser.js';
 import { extractQuestions, validateAnswer } from './question-extractor.js';
 
 /**
@@ -56,6 +56,63 @@ export class FormSessionManager {
     const metadata: FormMetadata = {
       sessionId: generateSessionId(),
       filePath,
+      title,
+      description: parseResult.info?.subject,
+      loadedAt: new Date(),
+      totalQuestions: questions.length,
+      answeredQuestions: 0,
+      requiredQuestions: questions.filter(q => q.required).length,
+      sections,
+    };
+
+    // Create the session
+    this.currentSession = {
+      metadata,
+      questions,
+      answers: new Map(),
+      currentQuestionIndex: 0,
+      isComplete: false,
+      rawText: cleanedText,
+    };
+
+    return metadata;
+  }
+
+  /**
+   * Load a PDF form from base64-encoded content
+   * @param content - Base64-encoded PDF content
+   * @param fileName - Optional filename for display purposes
+   * @returns The created form session metadata
+   */
+  async loadFormFromContent(content: string, fileName?: string): Promise<FormMetadata> {
+    // Decode base64 content to Buffer
+    const dataBuffer = Buffer.from(content, 'base64');
+
+    // Parse the PDF from buffer
+    const parseResult = await parsePDFFromBuffer(dataBuffer);
+    const cleanedText = cleanExtractedText(parseResult.text);
+
+    // Extract questions
+    const questions = extractQuestions(cleanedText);
+
+    // Determine form title
+    const displayName = fileName || 'Uploaded Form';
+    const title = parseResult.info?.title ||
+                  this.extractTitleFromText(cleanedText) ||
+                  displayName.replace('.pdf', '') ||
+                  'Untitled Form';
+
+    // Extract unique sections
+    const sections = [...new Set(
+      questions
+        .map(q => q.section)
+        .filter((s): s is string => !!s)
+    )];
+
+    // Create metadata
+    const metadata: FormMetadata = {
+      sessionId: generateSessionId(),
+      filePath: `[uploaded] ${displayName}`,
       title,
       description: parseResult.info?.subject,
       loadedAt: new Date(),

@@ -1,0 +1,29 @@
+id,customer_id,account_number,product_type,asx_apir_code,asset_name,quantity_units,current_value,asset_type,holding_type
+1,CUS001,PAN-SUP-78234561,panorama_super,BHP,BHP Group Limited,500,22500.00,shares,IHA
+2,CUS001,PAN-SUP-78234561,panorama_super,CBA,Commonwealth Bank of Australia,200,26000.00,shares,IHA
+3,CUS001,PAN-SUP-78234561,panorama_super,VAS,Vanguard Australian Shares Index ETF,1000,95000.00,etf,IHA
+4,CUS001,PAN-SUP-78234561,panorama_super,FSF0977AU,Colonial First State Wholesale Geared Share Fund,2500,45000.00,managed_fund,MP
+5,CUS002,PAN-SUP-89345672,panorama_super,CSL,CSL Limited,150,45000.00,shares,IHA
+6,CUS002,PAN-SUP-89345672,panorama_super,WBC,Westpac Banking Corporation,800,20000.00,shares,IHA
+7,CUS002,PAN-SUP-89345672,panorama_super,IOZ,iShares Core S&P/ASX 200 ETF,3000,90000.00,etf,MP
+8,CUS003,BSI-90456783,bt_super_invest,ANZ,ANZ Group Holdings Limited,600,17400.00,shares,IHA
+9,CUS003,BSI-90456783,bt_super_invest,TLS,Telstra Group Limited,2000,7600.00,shares,IHA
+10,CUS003,BSI-90456783,bt_super_invest,MGE0001AU,Magellan Global Fund,1500,42000.00,managed_fund,MP
+11,CUS003,BSI-90456783,bt_super_invest,BT0100AU,BT Managed Portfolio - Growth,1000,85000.00,managed_portfolio,MP
+12,CUS004,PAN-SUP-01567894,panorama_super,NAB,National Australia Bank Limited,400,14000.00,shares,IHA
+13,CUS004,PAN-SUP-01567894,panorama_super,WES,Wesfarmers Limited,300,21000.00,shares,IHA
+14,CUS004,PAN-SUP-01567894,panorama_super,VGS,Vanguard MSCI Index International Shares ETF,2000,180000.00,etf,IHA
+15,CUS004,PAN-SUP-01567894,panorama_super,RIM0001AU,Rimini Street Super Fund,5000,85000.00,managed_fund,TP
+16,CUS005,BSI-12678905,bt_super_invest,RIO,Rio Tinto Limited,350,42000.00,shares,IHA
+17,CUS005,BSI-12678905,bt_super_invest,MQG,Macquarie Group Limited,100,21500.00,shares,IHA
+18,CUS005,BSI-12678905,bt_super_invest,A200,BetaShares Australia 200 ETF,4000,52000.00,etf,IHA
+19,CUS005,BSI-12678905,bt_super_invest,BT0200AU,BT Tailored Portfolio - Balanced,2000,120000.00,tailored_portfolio,TP
+20,CUS006,BSI-23789016,bt_super_invest,STO,Santos Limited,1500,12000.00,shares,IHA
+21,CUS006,BSI-23789016,bt_super_invest,QAN,Qantas Airways Limited,2000,17000.00,shares,IHA
+22,CUS006,BSI-23789016,bt_super_invest,PLS0001AU,Platinum International Fund,3000,78000.00,managed_fund,MP
+23,CUS007,PAN-SUP-34890127,panorama_super,FMG,Fortescue Metals Group Ltd,1000,18000.00,shares,IHA
+24,CUS007,PAN-SUP-34890127,panorama_super,WOW,Woolworths Group Limited,500,16000.00,shares,IHA
+25,CUS007,PAN-SUP-34890127,panorama_super,IVV,iShares S&P 500 ETF,800,48000.00,etf,IHA
+26,CUS008,BSI-45901238,bt_super_invest,ALL,Aristocrat Leisure Limited,400,20000.00,shares,IHA
+27,CUS008,BSI-45901238,bt_super_invest,SHL,Sonic Healthcare Limited,600,18000.00,shares,IHA
+28,CUS008,BSI-45901238,bt_super_invest,BT0300AU,BT Managed Portfolio - Conservative,1500,62000.00,managed_portfolio,MP

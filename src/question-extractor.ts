@@ -3,7 +3,6 @@
  */
 
 import type { FormQuestion, QuestionType } from './types.js';
-import { v4 as uuidv4 } from 'uuid';
 
 // Since we can't use uuid, we'll create a simple ID generator
 function generateId(): string {

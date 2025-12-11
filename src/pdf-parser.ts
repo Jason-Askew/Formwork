@@ -8,26 +8,12 @@ import pdf from 'pdf-parse';
 import type { PDFParseResult } from './types.js';
 
 /**
- * Parse a PDF file and extract its text content
- * @param filePath - Path to the PDF file
+ * Parse a PDF from a Buffer and extract its text content
+ * @param dataBuffer - PDF file content as Buffer
  * @returns Parsed PDF result with text and metadata
  */
-export async function parsePDF(filePath: string): Promise<PDFParseResult> {
-  // Validate file exists
-  if (!existsSync(filePath)) {
-    throw new Error(`PDF file not found: ${filePath}`);
-  }
-
-  // Validate file extension
-  if (!filePath.toLowerCase().endsWith('.pdf')) {
-    throw new Error(`File is not a PDF: ${filePath}`);
-  }
-
+export async function parsePDFFromBuffer(dataBuffer: Buffer): Promise<PDFParseResult> {
   try {
-    // Read the file
-    const dataBuffer = await readFile(filePath);
-
-    // Parse the PDF
     const data = await pdf(dataBuffer);
 
     return {
@@ -46,6 +32,27 @@ export async function parsePDF(filePath: string): Promise<PDFParseResult> {
     }
     throw new Error('Failed to parse PDF: Unknown error');
   }
+}
+
+/**
+ * Parse a PDF file and extract its text content
+ * @param filePath - Path to the PDF file
+ * @returns Parsed PDF result with text and metadata
+ */
+export async function parsePDF(filePath: string): Promise<PDFParseResult> {
+  // Validate file exists
+  if (!existsSync(filePath)) {
+    throw new Error(`PDF file not found: ${filePath}`);
+  }
+
+  // Validate file extension
+  if (!filePath.toLowerCase().endsWith('.pdf')) {
+    throw new Error(`File is not a PDF: ${filePath}`);
+  }
+
+  // Read the file and use the buffer parser
+  const dataBuffer = await readFile(filePath);
+  return parsePDFFromBuffer(dataBuffer);
 }
 
 /**

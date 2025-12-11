@@ -9,6 +9,7 @@
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
@@ -18,8 +19,16 @@ import {
   McpError,
 } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
+import { randomUUID } from 'node:crypto';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { FormSessionManager } from './form-session.js';
 import type { FormQuestion, ExportedFormData } from './types.js';
+
+// Parse command line arguments
+const args = process.argv.slice(2);
+const useHttp = args.includes('--http');
+const portIndex = args.indexOf('--port');
+const httpPort = portIndex !== -1 && args[portIndex + 1] ? parseInt(args[portIndex + 1], 10) : 3000;
 
 // Create form session manager instance
 const formManager = new FormSessionManager();
@@ -43,7 +52,11 @@ const server = new Server(
 // ============================================================================
 
 const LoadFormSchema = z.object({
-  filePath: z.string().describe('Absolute path to the PDF form file'),
+  filePath: z.string().optional().describe('Absolute path to the PDF form file'),
+  content: z.string().optional().describe('Base64-encoded PDF file content (for uploaded files)'),
+  fileName: z.string().optional().describe('Original filename (used when providing content)'),
+}).refine(data => data.filePath || data.content, {
+  message: 'Either filePath or content must be provided',
 });
 
 const AnswerQuestionSchema = z.object({
@@ -90,7 +103,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
     tools: [
       {
         name: 'load_form',
-        description: 'Load a PDF form from a file path. This extracts all questions and prepares the form for conversational filling.',
+        description: 'Load a PDF form from a file path OR from uploaded file content. This extracts all questions and prepares the form for conversational filling.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -98,8 +111,15 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               type: 'string',
               description: 'Absolute path to the PDF form file',
             },
+            content: {
+              type: 'string',
+              description: 'Base64-encoded PDF file content (for uploaded files)',
+            },
+            fileName: {
+              type: 'string',
+              description: 'Original filename (used when providing content)',
+            },
           },
-          required: ['filePath'],
         },
       },
       {
@@ -270,8 +290,19 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   try {
     switch (name) {
       case 'load_form': {
-        const { filePath } = LoadFormSchema.parse(args);
-        const metadata = await formManager.loadForm(filePath);
+        const { filePath, content, fileName } = LoadFormSchema.parse(args);
+
+        let metadata;
+        if (content) {
+          // Load from uploaded content
+          metadata = await formManager.loadFormFromContent(content, fileName);
+        } else if (filePath) {
+          // Load from file path
+          metadata = await formManager.loadForm(filePath);
+        } else {
+          throw new McpError(ErrorCode.InvalidParams, 'Either filePath or content must be provided');
+        }
+
         const questions = formManager.getQuestions();
 
         return {
@@ -830,16 +861,94 @@ function formatAsText(data: ExportedFormData): string {
 // ============================================================================
 
 /**
- * Start the MCP server
+ * Start the MCP server with stdio transport
  */
-async function main() {
+async function startStdioServer() {
   const transport = new StdioServerTransport();
 
   await server.connect(transport);
 
   // Log to stderr to not interfere with MCP protocol on stdout
-  console.error('MCP Form Server started');
+  console.error('MCP Form Server started (stdio mode)');
   console.error('Ready to receive commands...');
+}
+
+/**
+ * Start the MCP server with Streamable HTTP transport
+ */
+async function startHttpServer() {
+  // Create the transport with session management
+  const transport = new StreamableHTTPServerTransport({
+    sessionIdGenerator: () => randomUUID(),
+  });
+
+  // Connect the server to the transport
+  await server.connect(transport);
+
+  // Create HTTP server to handle requests
+  const httpServer = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+    // Log incoming requests for debugging
+    console.error(`[${new Date().toISOString()}] ${req.method} ${req.url}`);
+    console.error(`  Headers: ${JSON.stringify(req.headers)}`);
+
+    // Set CORS headers for browser clients
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, Mcp-Session-Id, Last-Event-Id');
+    res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id');
+
+    // Handle preflight requests
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    // Route MCP endpoint to the transport (support both /mcp and root /)
+    if (req.url === '/mcp' || req.url?.startsWith('/mcp?') || req.url === '/' || req.url?.startsWith('/?')) {
+      await transport.handleRequest(req, res);
+    } else if (req.url === '/health') {
+      // Health check endpoint
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok', mode: 'http' }));
+    } else {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Not found' }));
+    }
+  });
+
+  httpServer.listen(httpPort, () => {
+    console.error(`MCP Form Server started (HTTP mode)`);
+    console.error(`Listening on http://localhost:${httpPort}`);
+    console.error(`MCP endpoint: http://localhost:${httpPort}/mcp`);
+    console.error('Ready to receive commands...');
+  });
+
+  // Handle graceful shutdown
+  process.on('SIGINT', async () => {
+    console.error('\nShutting down...');
+    await transport.close();
+    httpServer.close();
+    process.exit(0);
+  });
+
+  process.on('SIGTERM', async () => {
+    console.error('\nShutting down...');
+    await transport.close();
+    httpServer.close();
+    process.exit(0);
+  });
+}
+
+/**
+ * Main entry point
+ */
+async function main() {
+  if (useHttp) {
+    await startHttpServer();
+  } else {
+    await startStdioServer();
+  }
 }
 
 main().catch((error) => {
