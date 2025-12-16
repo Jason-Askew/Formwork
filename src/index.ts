@@ -22,13 +22,27 @@ import { z } from 'zod';
 import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { FormSessionManager } from './form-session.js';
+import { fillPDFForm, getCompletedFormPath, getPDFFormFields } from './pdf-filler.js';
 import type { FormQuestion, ExportedFormData } from './types.js';
+import { readFile } from 'fs/promises';
+import {
+  getOrchestratorStatus,
+  ingestForm as orchestratorIngestForm,
+  getAnswerSuggestions,
+  searchSimilarForms,
+  queryKnowledgeGraph,
+  listForms as listIngestedForms,
+} from './agent/index.js';
+import { analyzeFormWithVision } from './vision/index.js';
 
 // Parse command line arguments
 const args = process.argv.slice(2);
 const useHttp = args.includes('--http');
 const portIndex = args.indexOf('--port');
 const httpPort = portIndex !== -1 && args[portIndex + 1] ? parseInt(args[portIndex + 1], 10) : 3000;
+
+// Base URL for download links (set dynamically when HTTP server starts)
+let httpBaseUrl: string | undefined;
 
 // Create form session manager instance
 const formManager = new FormSessionManager();
@@ -277,6 +291,116 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
           properties: {},
         },
       },
+      {
+        name: 'export_filled_pdf',
+        description: 'Fill the PDF form with collected answers and generate a downloadable PDF file. Returns a URL where the filled form can be downloaded.',
+        inputSchema: {
+          type: 'object',
+          properties: {},
+        },
+      },
+      {
+        name: 'get_pdf_fields',
+        description: 'Get all fillable form fields from the current PDF. Useful for understanding what fields can be filled programmatically.',
+        inputSchema: {
+          type: 'object',
+          properties: {},
+        },
+      },
+      // Agentic tools
+      {
+        name: 'get_service_status',
+        description: 'Check the status of AI services (OpenAI, ChromaDB, Neo4j). Shows which services are configured and available.',
+        inputSchema: {
+          type: 'object',
+          properties: {},
+        },
+      },
+      {
+        name: 'analyze_form_visually',
+        description: 'Analyze a PDF form using GPT-4 Vision to extract human-readable field labels and understand the form layout. Requires OpenAI API key.',
+        inputSchema: {
+          type: 'object',
+          properties: {},
+        },
+      },
+      {
+        name: 'ingest_form',
+        description: 'Ingest the current form into the vector database (ChromaDB) and knowledge graph (Neo4j) for RAG-based suggestions. Optionally uses vision analysis.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            useVision: {
+              type: 'boolean',
+              description: 'Whether to use GPT-4 Vision for field label extraction (default: true)',
+              default: true,
+            },
+          },
+        },
+      },
+      {
+        name: 'suggest_answer',
+        description: 'Get AI-powered answer suggestions for a field based on historical answers and similar fields from RAG.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            fieldLabel: {
+              type: 'string',
+              description: 'The label/question text of the field',
+            },
+            fieldType: {
+              type: 'string',
+              description: 'The type of field (text, date, email, etc.)',
+            },
+            formType: {
+              type: 'string',
+              description: 'Optional form type for better suggestions',
+            },
+          },
+          required: ['fieldLabel', 'fieldType'],
+        },
+      },
+      {
+        name: 'search_similar_forms',
+        description: 'Search for similar forms in the knowledge base using semantic search.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            query: {
+              type: 'string',
+              description: 'Search query to find similar forms',
+            },
+            limit: {
+              type: 'number',
+              description: 'Maximum number of results (default: 5)',
+              default: 5,
+            },
+          },
+          required: ['query'],
+        },
+      },
+      {
+        name: 'query_knowledge_graph',
+        description: 'Query the Neo4j knowledge graph with natural language to find forms, fields, and answer patterns.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            query: {
+              type: 'string',
+              description: 'Natural language query (e.g., "list all forms", "find similar forms", "recent answers")',
+            },
+          },
+          required: ['query'],
+        },
+      },
+      {
+        name: 'list_ingested_forms',
+        description: 'List all forms that have been ingested into the knowledge base.',
+        inputSchema: {
+          type: 'object',
+          properties: {},
+        },
+      },
     ],
   };
 });
@@ -286,6 +410,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
  */
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args } = request.params;
+
+  // Log tool calls for debugging
+  console.error(`[${new Date().toISOString()}] TOOL CALL: ${name}`);
+  console.error(`  Args: ${JSON.stringify(args)}`);
 
   try {
     switch (name) {
@@ -629,6 +757,266 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         };
       }
 
+      case 'export_filled_pdf': {
+        ensureFormLoaded();
+        const pdfBytes = formManager.getPDFBytes();
+        if (!pdfBytes) {
+          throw new McpError(ErrorCode.InvalidRequest, 'No PDF data available for filling');
+        }
+
+        // Get the answers in the format expected by fillPDFForm
+        const answers = formManager.getAnswers();
+        const answerMap = new Map<string, { value: any; isValid: boolean }>();
+        for (const [id, answer] of answers) {
+          answerMap.set(id, { value: answer.value, isValid: answer.isValid });
+        }
+
+        // Fill the PDF
+        const result = await fillPDFForm(pdfBytes, answerMap, undefined, httpBaseUrl);
+
+        if (!result.success) {
+          throw new McpError(ErrorCode.InternalError, `Failed to fill PDF: ${result.errors.join(', ')}`);
+        }
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                success: true,
+                message: 'PDF form filled successfully',
+                filename: result.filename,
+                downloadUrl: result.downloadUrl,
+                fieldsFilled: result.fieldsFilled,
+                totalFields: result.fieldsTotal,
+                note: result.downloadUrl
+                  ? `Download your filled form at: ${result.downloadUrl}`
+                  : 'Form saved locally. Enable HTTP mode to get download URL.',
+                warnings: result.errors.length > 0 ? result.errors : undefined,
+              }, null, 2),
+            },
+          ],
+        };
+      }
+
+      case 'get_pdf_fields': {
+        ensureFormLoaded();
+        const pdfBytes = formManager.getPDFBytes();
+        if (!pdfBytes) {
+          throw new McpError(ErrorCode.InvalidRequest, 'No PDF data available');
+        }
+
+        const fields = await getPDFFormFields(pdfBytes);
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                totalFields: fields.length,
+                fields: fields,
+              }, null, 2),
+            },
+          ],
+        };
+      }
+
+      // Agentic tools
+      case 'get_service_status': {
+        const status = await getOrchestratorStatus();
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                services: {
+                  openai: {
+                    configured: status.openai,
+                    description: status.openai ? 'OpenAI API key is set' : 'Set OPENAI_API_KEY to enable vision and embeddings',
+                  },
+                  qdrant: {
+                    available: status.qdrant,
+                    description: status.qdrant ? 'Qdrant is running' : 'Qdrant not available - RAG features disabled',
+                  },
+                  neo4j: {
+                    available: status.neo4j,
+                    description: status.neo4j ? 'Neo4j is connected' : 'Neo4j not available - Graph RAG disabled',
+                  },
+                },
+              }, null, 2),
+            },
+          ],
+        };
+      }
+
+      case 'analyze_form_visually': {
+        ensureFormLoaded();
+        const pdfBytes = formManager.getPDFBytes();
+        if (!pdfBytes) {
+          throw new McpError(ErrorCode.InvalidRequest, 'No PDF data available');
+        }
+
+        const existingFields = await getPDFFormFields(pdfBytes);
+        const analysis = await analyzeFormWithVision(pdfBytes, existingFields);
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                success: true,
+                title: analysis.title,
+                formType: analysis.formType,
+                description: analysis.description,
+                pageCount: analysis.pages.length,
+                fieldsFound: analysis.allFields.length,
+                fields: analysis.allFields.map(f => ({
+                  label: f.label,
+                  description: f.description,
+                  section: f.section,
+                  type: f.fieldType,
+                  required: f.required,
+                  confidence: f.confidence,
+                  page: f.position.page,
+                })),
+              }, null, 2),
+            },
+          ],
+        };
+      }
+
+      case 'ingest_form': {
+        ensureFormLoaded();
+        const pdfBytes = formManager.getPDFBytes();
+        if (!pdfBytes) {
+          throw new McpError(ErrorCode.InvalidRequest, 'No PDF data available');
+        }
+
+        const useVision = (args as any)?.useVision !== false;
+        const metadata = formManager.getMetadata()!;
+
+        const result = await orchestratorIngestForm(pdfBytes, metadata.filePath, useVision);
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                success: result.errors.length === 0,
+                formId: result.formId,
+                title: result.title,
+                formType: result.formType,
+                fieldCount: result.fieldCount,
+                storage: {
+                  visionAnalyzed: result.visionAnalyzed,
+                  vectorStored: result.vectorStored,
+                  graphStored: result.graphStored,
+                },
+                errors: result.errors.length > 0 ? result.errors : undefined,
+              }, null, 2),
+            },
+          ],
+        };
+      }
+
+      case 'suggest_answer': {
+        const { fieldLabel, fieldType, formType } = args as { fieldLabel: string; fieldType: string; formType?: string };
+
+        if (!fieldLabel || !fieldType) {
+          throw new McpError(ErrorCode.InvalidParams, 'fieldLabel and fieldType are required');
+        }
+
+        const suggestions = await getAnswerSuggestions(fieldLabel, fieldType, formType);
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                fieldLabel,
+                fieldType,
+                suggestions: suggestions.map(s => ({
+                  value: s.value,
+                  confidence: Math.round(s.confidence * 100) + '%',
+                  source: s.source,
+                  reason: s.reason,
+                })),
+              }, null, 2),
+            },
+          ],
+        };
+      }
+
+      case 'search_similar_forms': {
+        const { query, limit } = args as { query: string; limit?: number };
+
+        if (!query) {
+          throw new McpError(ErrorCode.InvalidParams, 'query is required');
+        }
+
+        const results = await searchSimilarForms(query, limit || 5);
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                query,
+                results: results.map(r => ({
+                  id: r.id,
+                  title: r.title,
+                  formType: r.formType,
+                  relevance: Math.round(r.relevance * 100) + '%',
+                })),
+              }, null, 2),
+            },
+          ],
+        };
+      }
+
+      case 'query_knowledge_graph': {
+        const { query } = args as { query: string };
+
+        if (!query) {
+          throw new McpError(ErrorCode.InvalidParams, 'query is required');
+        }
+
+        const results = await queryKnowledgeGraph(query);
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                query,
+                results,
+              }, null, 2),
+            },
+          ],
+        };
+      }
+
+      case 'list_ingested_forms': {
+        const forms = await listIngestedForms();
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                totalForms: forms.length,
+                forms: forms.map(f => ({
+                  id: f.id,
+                  title: f.title,
+                  formType: f.formType,
+                  filePath: f.filePath,
+                })),
+              }, null, 2),
+            },
+          ],
+        };
+      }
+
       default:
         throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${name}`);
     }
@@ -904,6 +1292,13 @@ async function startHttpServer() {
       return;
     }
 
+    // Set the base URL from request headers (for Cloudflare tunnel or proxy)
+    if (!httpBaseUrl) {
+      const host = req.headers.host || `localhost:${httpPort}`;
+      const proto = req.headers['x-forwarded-proto'] || 'http';
+      httpBaseUrl = `${proto}://${host}`;
+    }
+
     // Route MCP endpoint to the transport (support both /mcp and root /)
     if (req.url === '/mcp' || req.url?.startsWith('/mcp?') || req.url === '/' || req.url?.startsWith('/?')) {
       await transport.handleRequest(req, res);
@@ -911,6 +1306,29 @@ async function startHttpServer() {
       // Health check endpoint
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ status: 'ok', mode: 'http' }));
+    } else if (req.url?.startsWith('/downloads/')) {
+      // Serve completed PDF forms
+      const filename = req.url.replace('/downloads/', '');
+      const filepath = getCompletedFormPath(filename);
+
+      if (!filepath) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'File not found' }));
+        return;
+      }
+
+      try {
+        const fileContent = await readFile(filepath);
+        res.writeHead(200, {
+          'Content-Type': 'application/pdf',
+          'Content-Disposition': `attachment; filename="${filename}"`,
+          'Content-Length': fileContent.length,
+        });
+        res.end(fileContent);
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Failed to read file' }));
+      }
     } else {
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Not found' }));

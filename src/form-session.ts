@@ -9,15 +9,112 @@ import type {
   FormAnswer,
   FormProgress,
   ExportedFormData,
+  QuestionType,
 } from './types.js';
-import { parsePDF, parsePDFFromBuffer, cleanExtractedText } from './pdf-parser.js';
+import { parsePDF, parsePDFFromBuffer, cleanExtractedText, readPDFFile } from './pdf-parser.js';
 import { extractQuestions, validateAnswer } from './question-extractor.js';
+import { getPDFFormFields } from './pdf-filler.js';
+import { findFormByFilePath, getFieldsByFormId, type FieldDocument } from './rag/index.js';
 
 /**
  * Generate a unique session ID
  */
 function generateSessionId(): string {
   return `session_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`;
+}
+
+/**
+ * Convert a PDF field name to a more human-readable question text
+ */
+function fieldNameToQuestionText(fieldName: string): string {
+  // Remove common prefixes like numbers, underscores
+  let text = fieldName
+    .replace(/^[\d_]+/, '') // Remove leading numbers/underscores
+    .replace(/_/g, ' ')     // Replace underscores with spaces
+    .replace(/([a-z])([A-Z])/g, '$1 $2') // Add space before capitals
+    .trim();
+
+  // If the field name is just a number or very short, keep original
+  if (!text || text.length < 2) {
+    text = `Field: ${fieldName}`;
+  }
+
+  // Capitalize first letter
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+/**
+ * Map PDF field type to FormQuestion type
+ */
+function pdfFieldTypeToQuestionType(pdfType: string): QuestionType {
+  switch (pdfType.toLowerCase()) {
+    case 'checkbox':
+      return 'yes_no';
+    case 'dropdown':
+      return 'multiple_choice';
+    case 'radiogroup':
+      return 'multiple_choice';
+    case 'text':
+    default:
+      return 'text';
+  }
+}
+
+/**
+ * Extract questions from PDF form fields
+ * If storedFieldMappings is provided, use the stored Vision-analyzed labels instead of deriving from field names
+ */
+async function extractQuestionsFromPDFFields(
+  pdfBytes: Buffer,
+  storedFieldMappings?: Map<string, FieldDocument>
+): Promise<FormQuestion[]> {
+  const fields = await getPDFFormFields(pdfBytes);
+
+  return fields.map((field, index) => {
+    // Check if we have a stored Vision-analyzed label for this field
+    const storedField = storedFieldMappings?.get(field.name);
+
+    // Use stored label if available, then tooltip, then derive from field name
+    let questionText: string;
+    let section: string | undefined;
+
+    if (storedField && storedField.label) {
+      // Use the Vision-analyzed label from Qdrant
+      questionText = storedField.label;
+      section = storedField.section;
+    } else {
+      // Fall back to tooltip or derive from field name
+      questionText = field.tooltip || fieldNameToQuestionText(field.name);
+    }
+
+    // If we have position info, add page context
+    let helpText: string | undefined;
+    if (storedField?.description) {
+      helpText = storedField.description;
+    } else if (field.pageNumber) {
+      helpText = `Page ${field.pageNumber}`;
+      if (field.rect) {
+        // Add rough position hint (top/middle/bottom of page)
+        const yPos = field.rect.y;
+        if (yPos > 600) helpText += ', top';
+        else if (yPos > 300) helpText += ', middle';
+        else helpText += ', bottom';
+      }
+    }
+
+    return {
+      id: field.name, // Use field name as ID for direct mapping when filling
+      text: questionText,
+      type: pdfFieldTypeToQuestionType(field.type),
+      required: storedField?.required ?? field.isRequired ?? false,
+      options: field.options,
+      helpText,
+      section,
+      order: index,
+      pdfFieldName: field.name, // Store original field name
+      pdfFieldType: field.type,
+    };
+  });
 }
 
 /**
@@ -32,15 +129,46 @@ export class FormSessionManager {
    * @returns The created form session metadata
    */
   async loadForm(filePath: string): Promise<FormMetadata> {
-    // Parse the PDF
+    // Read the PDF bytes first (for later form filling)
+    const pdfBytes = await readPDFFile(filePath);
+
+    // Parse the PDF for text (used for title extraction and fallback)
     const parseResult = await parsePDF(filePath);
     const cleanedText = cleanExtractedText(parseResult.text);
 
-    // Extract questions
-    const questions = extractQuestions(cleanedText);
+    // Check if this form has been previously ingested with Vision analysis
+    let storedFieldMappings: Map<string, FieldDocument> | undefined;
+    let storedTitle: string | undefined;
 
-    // Determine form title
-    const title = parseResult.info?.title ||
+    try {
+      const storedForm = await findFormByFilePath(filePath);
+      if (storedForm) {
+        storedTitle = storedForm.title;
+        const storedFields = await getFieldsByFormId(storedForm.id);
+        if (storedFields.length > 0) {
+          // Create a map of pdfFieldName -> FieldDocument for quick lookup
+          storedFieldMappings = new Map();
+          for (const field of storedFields) {
+            storedFieldMappings.set(field.pdfFieldName, field);
+          }
+        }
+      }
+    } catch {
+      // Qdrant not available or error - continue without stored mappings
+    }
+
+    // Try to extract questions from PDF form fields first (preferred)
+    // Pass stored field mappings if available for Vision-analyzed labels
+    let questions = await extractQuestionsFromPDFFields(pdfBytes, storedFieldMappings);
+
+    // If no PDF form fields found, fall back to text extraction
+    if (questions.length === 0) {
+      questions = extractQuestions(cleanedText);
+    }
+
+    // Determine form title (prefer stored Vision-analyzed title)
+    const title = storedTitle ||
+                  parseResult.info?.title ||
                   this.extractTitleFromText(cleanedText) ||
                   filePath.split('/').pop()?.replace('.pdf', '') ||
                   'Untitled Form';
@@ -73,6 +201,7 @@ export class FormSessionManager {
       currentQuestionIndex: 0,
       isComplete: false,
       rawText: cleanedText,
+      pdfBytes,
     };
 
     return metadata;
@@ -85,15 +214,20 @@ export class FormSessionManager {
    * @returns The created form session metadata
    */
   async loadFormFromContent(content: string, fileName?: string): Promise<FormMetadata> {
-    // Decode base64 content to Buffer
-    const dataBuffer = Buffer.from(content, 'base64');
+    // Decode base64 content to Buffer (store for later form filling)
+    const pdfBytes = Buffer.from(content, 'base64');
 
-    // Parse the PDF from buffer
-    const parseResult = await parsePDFFromBuffer(dataBuffer);
+    // Parse the PDF from buffer for text (used for title extraction and fallback)
+    const parseResult = await parsePDFFromBuffer(pdfBytes);
     const cleanedText = cleanExtractedText(parseResult.text);
 
-    // Extract questions
-    const questions = extractQuestions(cleanedText);
+    // Try to extract questions from PDF form fields first (preferred)
+    let questions = await extractQuestionsFromPDFFields(pdfBytes);
+
+    // If no PDF form fields found, fall back to text extraction
+    if (questions.length === 0) {
+      questions = extractQuestions(cleanedText);
+    }
 
     // Determine form title
     const displayName = fileName || 'Uploaded Form';
@@ -130,6 +264,7 @@ export class FormSessionManager {
       currentQuestionIndex: 0,
       isComplete: false,
       rawText: cleanedText,
+      pdfBytes,
     };
 
     return metadata;
@@ -427,6 +562,13 @@ export class FormSessionManager {
    */
   getRawText(): string | null {
     return this.currentSession?.rawText ?? null;
+  }
+
+  /**
+   * Get the original PDF bytes for form filling
+   */
+  getPDFBytes(): Buffer | null {
+    return this.currentSession?.pdfBytes ?? null;
   }
 
   /**

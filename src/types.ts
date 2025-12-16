@@ -24,6 +24,10 @@ export interface FormQuestion {
   section?: string;
   /** Order/position in the form */
   order: number;
+  /** Original PDF field name (for direct mapping when filling) */
+  pdfFieldName?: string;
+  /** Original PDF field type */
+  pdfFieldType?: string;
 }
 
 /**
@@ -100,6 +104,8 @@ export interface FormSession {
   isComplete: boolean;
   /** Raw text extracted from the PDF */
   rawText: string;
+  /** Original PDF bytes for form filling */
+  pdfBytes?: Buffer;
 }
 
 /**

@@ -87,6 +87,23 @@ export async function parsePDFByPages(filePath: string): Promise<string[]> {
 }
 
 /**
+ * Read a PDF file and return its raw bytes
+ * @param filePath - Path to the PDF file
+ * @returns PDF file contents as Buffer
+ */
+export async function readPDFFile(filePath: string): Promise<Buffer> {
+  if (!existsSync(filePath)) {
+    throw new Error(`PDF file not found: ${filePath}`);
+  }
+
+  if (!filePath.toLowerCase().endsWith('.pdf')) {
+    throw new Error(`File is not a PDF: ${filePath}`);
+  }
+
+  return readFile(filePath);
+}
+
+/**
  * Clean and normalize extracted text
  * @param text - Raw extracted text
  * @returns Cleaned text
